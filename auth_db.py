@@ -208,20 +208,23 @@ def email_exists(email, exclude_uid=None):
 
 # ─── User creation ──────────────────────────────────────────────────────
 
-def create_user(name, email, password_hash, password_salt, role='user'):
+def create_user(name, email, password_hash, password_salt, role='user', email_verified=0):
     """Insert and return new user id (str/int)."""
     if _use_mongo():
         import mongo_db
         u = mongo_db.create_user(name, email, password_hash, password_salt, role=role)
+        if u and email_verified:
+            mongo_db.update_user(str(u['_id']), {'email_verified': True})
         return str(u['_id']) if u else None
     conn = _sqlite_conn()
     try:
         c = conn.cursor()
         now = _now_iso()
+        ev = 1 if (email_verified or role in ('admin', 'super_admin')) else 0
         c.execute('''INSERT INTO users (name, email, password_hash, password_salt, role,
                      email_verified, created_at, updated_at, telegram_notifications)
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)''',
-                  (name, email, password_hash, password_salt, role, 0, now, now, 1))
+                  (name, email, password_hash, password_salt, role, ev, now, now, 1))
         uid = c.lastrowid
         c.execute('INSERT OR IGNORE INTO settings (user_id) VALUES (?)', (uid,))
         conn.commit()

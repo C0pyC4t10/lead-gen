@@ -26,7 +26,28 @@ BRAND_CONTACT       = 'FBBF24'   # Warning Amber (used for admin marker)
 BRAND_LINE = 'Scraven · Skarbol Tech · Confidential — for internal use only'
 BRAND_WEBSITE = 'https://skarboltech.com'
 
-# Load .env FIRST so mongo_db picks up MONGODB_URI/MONGODB_DB at import time.
+# Agent imports
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'lead-gen-agent'))
+_AGENT_CACHE = None
+_AGENT_RUNNER_CACHE = None
+
+def _get_agent():
+    global _AGENT_CACHE
+    if _AGENT_CACHE is None:
+        from agent import build_agent
+        _AGENT_CACHE = build_agent()
+    return _AGENT_CACHE
+
+def _get_runner():
+    global _AGENT_RUNNER_CACHE
+    if _AGENT_RUNNER_CACHE is None:
+        import agent_runner
+        _AGENT_RUNNER_CACHE = {
+            'create_run': agent_runner.create_run,
+            'get_run': agent_runner.get_run,
+            'get_active_runs': agent_runner.get_active_runs,
+        }
+    return _AGENT_RUNNER_CACHE
 env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.env')
 if os.path.exists(env_path):
     with open(env_path) as f:
@@ -465,7 +486,7 @@ def _seed_default_users():
                         email_verified=1)
                     refreshed += 1
             else:
-                auth_db.create_user(name, email, h, salt, role=role)
+                auth_db.create_user(name, email, h, salt, role=role, email_verified=1)
                 seeded += 1
         if seeded:
             print(f'[seed] Seeded {seeded} default users', flush=True)
@@ -934,6 +955,34 @@ def send_telegram_notification(lead, action='saved', user_id=None):
     threading.Thread(target=_do_send, daemon=True).start()
 
 
+def _save_to_daily_new_leads_files(data):
+    """Save newly extracted leads into dedicated daily CSV and Excel files (no duplicates)."""
+    try:
+        from structured_leads_csv import append_structured_lead, STRUCTURED_COLUMNS
+        status, csv_path = append_structured_lead(data)
+    except Exception as e:
+        print(f"  [daily-file] structured CSV save warning: {e}", flush=True)
+        csv_path = os.path.join(LEADS_DIR, f"new_leads_{datetime.now().strftime('%Y-%m-%d')}.csv")
+
+    # Also save to a dedicated daily extension/new-leads file: collected_leads/new_leads_YYYY-MM-DD.csv
+    day_str = datetime.now().strftime('%Y-%m-%d')
+    new_csv_path = os.path.join(LEADS_DIR, f"new_leads_{day_str}.csv")
+    try:
+        os.makedirs(LEADS_DIR, exist_ok=True)
+        file_exists = os.path.exists(new_csv_path) and os.path.getsize(new_csv_path) > 0
+        row_dict = {col: str(data.get(col, '') or '').replace('\r', ' ').replace('\n', ' ') for col in CSV_COLUMNS}
+        if not row_dict.get('date'):
+            row_dict['date'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        with open(new_csv_path, 'a', newline='', encoding='utf-8') as f:
+            writer = csv.DictWriter(f, fieldnames=CSV_COLUMNS)
+            if not file_exists:
+                writer.writeheader()
+            writer.writerow(row_dict)
+    except Exception as e:
+        print(f"  [daily-file] new_leads CSV write warning: {e}", flush=True)
+    return new_csv_path
+
+
 def append_lead(data, notify_telegram=True, user_id=None):
     page_url = data.get('page_url', '').strip()
     if not page_url:
@@ -944,10 +993,9 @@ def append_lead(data, notify_telegram=True, user_id=None):
         if result is None:
             return False, 'Database unavailable'
         if isinstance(result, dict) and result.get('duplicate'):
-            existing = mongo_db.find_lead_by_url(page_url, user_id)
-            if existing and notify_telegram:
-                send_telegram_notification(mongo_db.serialize(existing), 'duplicate', user_id=user_id)
+            # Do NOT send duplicate notifications to Telegram
             return False, 'duplicate'
+        _save_to_daily_new_leads_files(data)
         print(f"LEAD SAVED: {data.get('business_name') or 'Unknown'} | {page_url} | telegram={notify_telegram} | storage=mongo", flush=True)
         if notify_telegram:
             send_telegram_notification(data, 'saved', user_id=user_id)
@@ -955,14 +1003,13 @@ def append_lead(data, notify_telegram=True, user_id=None):
 
     ok, msg = leads_db.add_lead(data, user_id)
     if msg == 'duplicate':
-        existing = leads_db.get_lead_by_url(page_url)
-        if existing and notify_telegram:
-            send_telegram_notification(existing, 'duplicate', user_id=user_id)
+        # Do NOT send duplicate notifications to Telegram
         return False, 'duplicate'
     if not ok:
         return False, msg
 
-    print(f"LEAD SAVED: {data.get('business_name') or 'Unknown'} | {page_url} | telegram={notify_telegram} | storage=sqlite", flush=True)
+    new_file_path = _save_to_daily_new_leads_files(data)
+    print(f"LEAD SAVED: {data.get('business_name') or 'Unknown'} | {page_url} | file={new_file_path} | telegram={notify_telegram} | storage=sqlite", flush=True)
     if notify_telegram:
         send_telegram_notification(data, 'saved', user_id=user_id)
     return True, 'Lead saved'
@@ -2867,8 +2914,9 @@ class Handler(BaseHTTPRequestHandler):
                 user = require_auth(self)
                 if not user: return
                 is_admin = user['role'] in ('admin', 'super_admin')
+                url_norm = leads_db._norm_url(url_param)
                 leads = read_all_leads(user_id=user['id'], include_all_users=is_admin)
-                lead = next((l for l in leads if l.get('page_url', '').strip() == url_param), None)
+                lead = next((l for l in leads if l.get('page_url', '').strip() == url_param or (url_norm and leads_db._norm_url(l.get('page_url', '')) == url_norm)), None)
                 if lead:
                     self._json(200, lead)
                 else:
@@ -3243,6 +3291,10 @@ class Handler(BaseHTTPRequestHandler):
             self._serve_static('reset-password.html')
         elif parsed.path == '/admin':
             self._serve_static('admin.html')
+        elif parsed.path == '/chat':
+            self._serve_static('chat.html')
+        elif parsed.path == '/history':
+            self._serve_static('history.html')
         elif parsed.path == '/api/auth/me':
             user = require_auth(self)
             if not user: return
@@ -3524,6 +3576,9 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(content)
             return
+        elif parsed.path.startswith('/static/'):
+            filename = parsed.path.lstrip('/')
+            self._serve_static(filename)
         else:
             self._json(404, {'error': 'Not found'})
 
@@ -4712,7 +4767,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 # \u2500\u2500 Telegram Polling (incoming message handler) \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
-BOT_API = os.environ.get('TELEGRAM_BOT_API', 'http://localhost:8081/bot')
+BOT_API = os.environ.get('TELEGRAM_BOT_API', 'https://api.telegram.org/bot')
 _last_update_offset = 0
 
 
@@ -4920,8 +4975,13 @@ def _run_hunt(cat, chat_id, thread_id, extra_args, count):
 def _resolve_cat(raw):
     r = raw.strip().lower()
     for alias, canon in CATEGORY_ALIASES.items():
-        if r == alias.lower() or r == canon.lower():
-            return canon
+        if r != alias.lower():
+            continue
+        candidates = canon if isinstance(canon, (list, tuple)) else [canon]
+        for candidate in candidates:
+            if candidate in CATEGORY_QUERIES:
+                return candidate
+        return None
     for key in CATEGORY_QUERIES:
         if r == key.lower():
             return key

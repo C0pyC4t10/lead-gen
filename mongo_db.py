@@ -400,13 +400,6 @@ def save_lead(data, user_id):
         'saved_by_user_name': data.get('saved_by_user_name', ''),
         'created_at': now,
     }
-    existing = db.leads.find_one({
-        'page_url': doc['page_url'],
-        'saved_by_user_id': doc['saved_by_user_id'],
-        'deleted_at': None,
-    })
-    if existing:
-        return {'duplicate': True, 'id': str(existing['_id'])}
     result = db.leads.insert_one(doc)
     doc['_id'] = result.inserted_id
     return doc

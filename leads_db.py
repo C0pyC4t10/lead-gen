@@ -128,15 +128,19 @@ def row_to_dict(row):
         return None
     return dict(row)
 
+def _norm_url(u):
+    u = (u or '').strip().lower()
+    for prefix in ('https://www.', 'http://www.', 'https://m.', 'http://m.', 'https://web.', 'http://web.', 'https://', 'http://'):
+        if u.startswith(prefix):
+            u = u[len(prefix):]
+            break
+    if 'profile.php' not in u:
+        u = u.split('?')[0]
+    return u.split('#')[0].rstrip('/')
+
 def add_lead(data, user_id=None):
     conn = get_conn()
     c = conn.cursor()
-    page_url = data.get('page_url', '').strip()
-    if page_url:
-        c.execute('SELECT id FROM leads WHERE page_url = ? AND deleted_at = ?', (page_url, ''))
-        if c.fetchone():
-            conn.close()
-            return False, 'duplicate'
     now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
     cols = {k: str(data.get(k, '')) for k in LEADS_COLUMNS}
     cols['date'] = now
@@ -166,6 +170,16 @@ def get_lead_by_url(page_url, include_trashed=False):
     else:
         c.execute('SELECT * FROM leads WHERE page_url = ? AND deleted_at = ?', (page_url, ''))
     row = c.fetchone()
+    if row is None and page_url:
+        norm_target = _norm_url(page_url)
+        if include_trashed:
+            c.execute('SELECT * FROM leads')
+        else:
+            c.execute('SELECT * FROM leads WHERE deleted_at = ?', ('',))
+        for cand in c.fetchall():
+            if _norm_url(cand['page_url']) == norm_target:
+                row = cand
+                break
     conn.close()
     return row_to_dict(row)
 

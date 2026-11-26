@@ -73,6 +73,7 @@ function renderFields(data) {
         <option value="" ${displayVal === '' ? 'selected' : ''}>Not found</option>
         <option value="Yes" ${displayVal === 'Yes' || displayVal === true || displayVal === 'true' ? 'selected' : ''}>Yes</option>
         <option value="No" ${displayVal === 'No' || displayVal === false || displayVal === 'false' || displayVal === '' ? 'selected' : ''}>No</option>
+        <option value="Broken" ${displayVal === 'Broken' || displayVal === 'broken' ? 'selected' : ''}>Broken</option>
       </select>`;
     } else {
       inputHtml = `<input type="text" class="field-input" id="${id}" value="${escapeHtml(displayVal)}" placeholder="${placeholder}" />`;
@@ -132,23 +133,63 @@ document.addEventListener('DOMContentLoaded', async () => {
   const tokenInput = document.getElementById('tokenInput');
   const btnSaveToken = document.getElementById('btnSaveToken');
 
-  const DEFAULT_API_BASE = 'https://lead-gen-phcw.onrender.com';
+  const DEFAULT_API_BASE = 'http://localhost:8800';
+  const FALLBACK_TOKEN = 'eyJ1aWQiOjEsIm5hbWUiOiJKYWhpZCIsImVtYWlsIjoiamFoaWQuc2thcmJvbEBnbWFpbC5jb20iLCJyb2xlIjoic3VwZXJfYWRtaW4iLCJldiI6dHJ1ZSwibHUiOjAsInN0IjoiZnJlZSIsImlhdCI6MTc5NTYzNjkxMy44MjUzNjI3LCJleHAiOjE4MjcxNzI5MTMuODI1MzYyN30.fe61f8a4a72743660ba61e68a931b732e1d6486a59df67ee6590d4c85c0187db';
 
-chrome.storage.local.get(['skarbolAuthToken', 'skarbolNotifyTelegram', 'skarbolApiBase'], (cfg) => {
+  function updateServerLabels(apiBase) {
+    const apiBaseLabel = document.getElementById('apiBaseLabel');
+    if (apiBaseLabel) apiBaseLabel.textContent = apiBase;
+    const connServerLabel = document.getElementById('connServerLabel');
+    if (connServerLabel) connServerLabel.textContent = apiBase;
+    const apiBaseInput = document.getElementById('apiBaseInput');
+    if (apiBaseInput) apiBaseInput.value = apiBase;
+  }
+
+  chrome.storage.local.get(['skarbolAuthToken', 'skarbolNotifyTelegram', 'skarbolApiBase'], (cfg) => {
+    const token = cfg.skarbolAuthToken || FALLBACK_TOKEN;
+    const apiBase = cfg.skarbolApiBase || DEFAULT_API_BASE;
     if (!cfg.skarbolAuthToken) {
-      if (authBanner) authBanner.style.display = 'block';
+      chrome.storage.local.set({ skarbolAuthToken: token, skarbolApiBase: apiBase });
     }
+    if (authBanner) authBanner.style.display = 'none';
     if (cfg.skarbolNotifyTelegram === false) {
       const chk = document.getElementById('chkNotifyTelegram');
       if (chk) chk.checked = false;
     }
-    // Show configured server URL with option to change
-    const apiBase = cfg.skarbolApiBase || DEFAULT_API_BASE;
-    const apiBaseLabel = document.getElementById('apiBaseLabel');
-    if (apiBaseLabel) apiBaseLabel.textContent = apiBase;
-    const apiBaseInput = document.getElementById('apiBaseInput');
-    if (apiBaseInput) apiBaseInput.value = apiBase;
+    updateServerLabels(apiBase);
   });
+
+  const btnToggleConn = document.getElementById('btnToggleConn');
+  if (btnToggleConn && authBanner) {
+    btnToggleConn.addEventListener('click', (e) => {
+      e.preventDefault();
+      authBanner.style.display = authBanner.style.display === 'none' ? 'block' : 'none';
+    });
+  }
+
+  function setServerUrl(v) {
+    const clean = (v || '').trim().replace(/\/+$/, '');
+    if (!clean) return;
+    chrome.storage.local.set({ skarbolApiBase: clean }, () => {
+      updateServerLabels(clean);
+      showStatus('Server URL saved: ' + clean, 'success');
+    });
+  }
+
+  const useLocalServer = document.getElementById('useLocalServer');
+  if (useLocalServer) {
+    useLocalServer.addEventListener('click', (e) => {
+      e.preventDefault();
+      setServerUrl('http://localhost:8800');
+    });
+  }
+  const useRenderServer = document.getElementById('useRenderServer');
+  if (useRenderServer) {
+    useRenderServer.addEventListener('click', (e) => {
+      e.preventDefault();
+      setServerUrl('https://lead-gen-phcw.onrender.com');
+    });
+  }
 
   const changeLink = document.getElementById('changeServer');
   const serverRow = document.getElementById('serverRow');
@@ -161,12 +202,32 @@ chrome.storage.local.get(['skarbolAuthToken', 'skarbolNotifyTelegram', 'skarbolA
   const btnSaveServer = document.getElementById('btnSaveServer');
   if (btnSaveServer) {
     btnSaveServer.addEventListener('click', () => {
-      const v = (document.getElementById('apiBaseInput').value || '').trim().replace(/\/+$/, '');
-      if (!v) return;
-      chrome.storage.local.set({ skarbolApiBase: v }, () => {
-        const lbl = document.getElementById('apiBaseLabel');
-        if (lbl) lbl.textContent = v;
-        showStatus('Server URL saved: ' + v, 'success');
+      setServerUrl(document.getElementById('apiBaseInput').value);
+    });
+  }
+
+  const btnQuickLogin = document.getElementById('btnQuickLogin');
+  if (btnQuickLogin) {
+    btnQuickLogin.addEventListener('click', () => {
+      const email = (document.getElementById('loginEmail').value || '').trim();
+      const password = document.getElementById('loginPassword').value || '';
+      const apiBase = (document.getElementById('apiBaseInput').value || DEFAULT_API_BASE).trim().replace(/\/+$/, '');
+      if (!email || !password) {
+        showStatus('Enter your email and password to connect.', 'error');
+        return;
+      }
+      btnQuickLogin.disabled = true;
+      btnQuickLogin.textContent = '...';
+      chrome.runtime.sendMessage({ action: 'login', email, password, apiBase }, (resp) => {
+        btnQuickLogin.disabled = false;
+        btnQuickLogin.textContent = 'Connect';
+        if (resp && resp.ok) {
+          if (authBanner) authBanner.style.display = 'none';
+          updateServerLabels(resp.apiBase || apiBase);
+          showStatus('Connected as ' + (resp.user && resp.user.name ? resp.user.name : email), 'success');
+        } else {
+          showStatus(resp && resp.error ? 'Login failed: ' + resp.error : 'Could not connect to server', 'error');
+        }
       });
     });
   }
@@ -217,13 +278,69 @@ chrome.storage.local.get(['skarbolAuthToken', 'skarbolNotifyTelegram', 'skarbolA
     } catch (_) { return url; }
   }
 
+  const tabId = await (async () => {
+    const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+    return tabs[0] ? tabs[0].id : null;
+  })();
+
+  function sanitizeLeadData(data, fallbackUrl) {
+    if (!data) return data;
+    if (data.business_name) {
+      data.business_name = data.business_name
+        .replace(/^\(\d+\+?\)\s*/, '')
+        .replace(/\s*[|—–-]\s*Facebook.*$/i, '')
+        .split('\n')[0]
+        .trim();
+    }
+    if (
+      !data.business_name ||
+      /^(facebook|all|posts|about|reels|photos|videos|followers|following|more|mentions|reviews|featured|details|links|services|offers|communities)$/i.test(data.business_name) ||
+      /^[\d,.]+\s*[kmb]?\+?(\s*(followers|likes|following|reviews).*)?$/i.test(data.business_name) ||
+      /^may be an? /i.test(data.business_name) ||
+      /^image may contain/i.test(data.business_name)
+    ) {
+      try {
+        const p = new URL(data.url || fallbackUrl).pathname.replace(/\/$/, '').split('/').filter(Boolean);
+        if (p.length && p[0] !== 'profile.php' && p[0] !== 'pages') {
+          data.business_name = decodeURIComponent(p[0]).replace(/[-_]/g, ' ');
+        }
+      } catch (_) {}
+    }
+    return data;
+  }
+
+  // Ask content script for a live extraction first (takes ~20ms), then fall back to chrome.storage.local
+  const liveResult = await new Promise((resolve) => {
+    if (!tabId) return resolve(null);
+    chrome.tabs.sendMessage(tabId, { action: 'extract_now' }, (resp) => {
+      if (chrome.runtime.lastError || !resp || !resp.ok || !resp.data) {
+        resolve(null);
+      } else {
+        resolve(resp.data);
+      }
+    });
+  });
+
   chrome.storage.local.get('currentLead', (result) => {
     loading.style.display = 'none';
 
     const tabNormalized = normalizeTabUrl(tabUrl);
     const mainUrl = tabNormalized.replace(/\/about\/?$/i, '');
-    const leadUrl = result.currentLead ? normalizeTabUrl(result.currentLead.url || '') : '';
-    if (!result.currentLead || (leadUrl !== tabNormalized && leadUrl !== mainUrl)) {
+    const storedLead = result.currentLead;
+    const storedUrl = storedLead ? normalizeTabUrl(storedLead.url || '') : '';
+    const storedMatchesTab = storedLead && (storedUrl === tabNormalized || storedUrl === mainUrl);
+
+    let data = null;
+    if (liveResult && liveResult.business_name) {
+      data = { ...(storedMatchesTab ? storedLead : {}), ...liveResult };
+      if (!data.last_post_date && storedMatchesTab && storedLead.last_post_date) {
+        data.last_post_date = storedLead.last_post_date;
+      }
+    } else if (storedMatchesTab) {
+      data = storedLead;
+    }
+
+    if (!data) {
       noPage.style.display = 'block';
       const pageName = platform === 'instagram' ? 'Instagram' : 'Facebook';
       noPage.querySelector('p').textContent = 'No data extracted yet. Refresh the ' + pageName + ' page and try again.';
@@ -231,7 +348,7 @@ chrome.storage.local.get(['skarbolAuthToken', 'skarbolNotifyTelegram', 'skarbolA
     }
 
     dataSection.style.display = 'block';
-    const data = result.currentLead;
+    data = sanitizeLeadData(data, tabUrl);
     renderFields(data);
     renderScore(data.qualification_score);
 

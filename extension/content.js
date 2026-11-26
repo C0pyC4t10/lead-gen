@@ -130,151 +130,170 @@
 
   function extractBusinessName() {
     const skipWords = new Set([
-      'notifications', 'home', 'watch', 'menu', 'settings', 'profile',
+      'all', 'notifications', 'home', 'watch', 'menu', 'settings', 'profile',
       'friends', 'photos', 'chats', 'about', 'messages', 'pages',
       'facebook', 'marketplace', 'groups', 'see all', 'search',
       'search results', 'create', 'saved', 'memories', 'most recent',
-      'unread', 'read', 'seen', 'delivered',
-      'followers', 'following', 'likes',
+      'unread', 'read', 'seen', 'delivered', 'followers', 'following', 'likes',
+      'posts', 'mentions', 'reviews', 'reels', 'videos', 'more', 'featured',
+      'intro', 'details', 'links', 'services', 'offers', 'communities', 'channels',
+      'channel', 'events', 'shop', 'live', 'guides', 'filters', 'manage',
+      'personal details', 'contact info', 'basic info', 'page transparency',
+      'whatsapp', 'message', 'follow', 'like', 'liked', 'share', 'send message',
+      'call now', 'book now', 'sign up', 'learn more', 'contact us', 'always open',
+      'open now', 'closed now', 'online booking', 'specialties', 'promotions',
     ]);
-    const skipAltPatterns = [
-      /no photo description available/i,
-      /^profile photo/i,
-      /^profile picture/i,
-      /^photo of/i,
-      /^picture of/i,
-      /^loading/i,
-      /^\d+$/,
-      /photos?\s+from/i,
-      /post/i,
-      /cover\s+photo/i,
-      /timeline/i,
-    ];
 
-    // Skip areas that never contain the business name (dialogs, sidebar, chat, notifications)
+    // Skip areas that never contain the business name (dialogs, sidebar, chat, notifications, top nav, tab bars)
     const skipAncestors = [
-      '[role="dialog"]', '[aria-label*="notification" i]', '[aria-label*="sidebar" i]',
+      '[role="dialog"]', '[role="banner"]', '[role="navigation"]',
+      '[role="tablist"]', '[role="tab"]', '[role="button"]', 'button',
+      '[aria-label*="notification" i]', '[aria-label*="sidebar" i]',
       '[aria-label*="chat" i]', '[aria-label*="messenger" i]', '[data-pagelet*="right" i]',
     ];
     const skipSelector = skipAncestors.join(',');
 
-    // JSON-LD structured data — server-rendered, survives DOM changes
+    function cleanBusinessNameCandidate(raw) {
+      if (!raw) return '';
+      let t = String(raw)
+        .replace(/^\(\d+\+?\)\s*/, '')
+        .replace(/\s*[|—–-]\s*Facebook.*$/i, '')
+        .replace(/\s+Verified\s*(?:account|page)?\s*$/i, '')
+        .replace(/\s*\u00a0\s*/g, ' ')
+        .split('\n')[0]
+        .trim();
+      if (!t || t.length < 2 || t.length > 100) return '';
+      const lower = t.toLowerCase();
+      if (skipWords.has(lower)) return '';
+      if (/^(\(\d+\+?\)\s*)?facebook$/i.test(t)) return '';
+      if (/^(may be an? |image may contain|no photo description|profile (photo|picture)|cover photo|photo of|picture of)/i.test(t)) return '';
+      // Reject bare follower/like counts like "1.3M", "15K", "2,400", or "1.3M followers"
+      if (/^[\d,.]+\s*[kmb]?\+?(\s*(followers|likes|following|reviews|members|people|জন|ফলোয়ার|লাইক).*)?$/i.test(t)) return '';
+      if (/^(followers|likes|following|reviews)\s*[\d,.]+\s*[kmb]?$/i.test(t)) return '';
+      // Reject timestamps / relative times ("26m", "23h", "November 20 at 5:57 PM")
+      if (/^\d{1,4}\s*[smhdwy]$/i.test(t)) return '';
+      if (/^(january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec)\s+\d{1,2}\b/i.test(t)) return '';
+      // Reject price ranges ("$$", "$$$") or ratings
+      if (/^[$৳€£¥+\s\d.★☆]+$/.test(t)) return '';
+      return t;
+    }
+
+    function getHeadingTextOnly(el) {
+      if (!el) return '';
+      const clone = el.cloneNode(true);
+      clone.querySelectorAll('svg, img, button, [role="button"], [aria-label*="Verified" i]').forEach(n => n.remove());
+      return cleanBusinessNameCandidate(clone.innerText || clone.textContent);
+    }
+
+    // 1. Visual Profile Title: Find the large heading (font-size >= 22px) in the top profile header area.
+    // On Facebook pages ("Apple Gadgets", "CreativeArt"), the page title is rendered at 28px–32px bold
+    // directly above "X followers • Y following". Tab items like "All" are 15px inside [role="tab"].
+    try {
+      const candidates = [];
+      const els = document.querySelectorAll('h1, h2, [role="heading"], [role="main"] span[dir="auto"]');
+      for (const el of els) {
+        if (el.closest(skipSelector)) continue;
+        // Skip elements that have block children or many child elements so we inspect the leaf heading itself
+        if (el.tagName === 'SPAN' && el.querySelector('span, div, a, h1, h2')) continue;
+        const rect = el.getBoundingClientRect();
+        if (rect.width < 20 || rect.height < 16) continue;
+        // Must be near the top of the page (profile header region, even if scrolled slightly)
+        const docTop = rect.top + window.scrollY;
+        if (docTop < 40 || docTop > 650) continue;
+        const style = window.getComputedStyle(el);
+        const fontSize = parseFloat(style.fontSize || '0');
+        if (fontSize < 22) continue;
+        const t = getHeadingTextOnly(el);
+        if (!t) continue;
+        const fontWeight = parseInt(style.fontWeight, 10) || (style.fontWeight === 'bold' ? 700 : 400);
+        // Bonus if it's an h1 or right above "followers" text
+        let score = fontSize * 10 + (fontWeight >= 600 ? 50 : 0) + (el.tagName === 'H1' || el.closest('h1') ? 100 : 0);
+        candidates.push({ text: t, score, docTop });
+      }
+      if (candidates.length > 0) {
+        candidates.sort((a, b) => b.score - a.score || a.docTop - b.docTop);
+        return candidates[0].text;
+      }
+    } catch (_) {}
+
+    // 2. Anchor right before the follower count: find the "X followers" element in the header
+    // and look at the preceding heading in the same header container.
+    try {
+      const allLinks = document.querySelectorAll('a[href*="/followers"], a[href*="sk=followers"]');
+      for (const fLink of allLinks) {
+        if (fLink.closest(skipSelector)) continue;
+        let container = fLink.parentElement;
+        for (let depth = 0; depth < 5 && container; depth++) {
+          const headings = container.querySelectorAll('h1, h2, [role="heading"]');
+          for (const h of headings) {
+            if (h.closest(skipSelector)) continue;
+            const t = getHeadingTextOnly(h);
+            if (t) return t;
+          }
+          container = container.parentElement;
+        }
+      }
+    } catch (_) {}
+
+    // 3. Post author link in Featured / Posts feed matching current page slug
+    // (Every post by the page starts with the exact page name in bold/strong linking to the page)
+    const slug = (window.location.pathname.replace(/\/$/, '').split('/').filter(Boolean)[0] || '').toLowerCase();
+    if (slug && slug !== 'profile.php' && slug !== 'pages') {
+      const anchors = document.querySelectorAll(`[role="main"] a[href*="/${slug}" i]`);
+      for (const a of anchors) {
+        if (a.closest(skipSelector)) continue;
+        const href = (a.getAttribute('href') || '').split('?')[0].replace(/\/+$/, '');
+        // Only match links pointing to the root page URL (or post author link), NOT /All, /followers, /about, /photos, etc.
+        if (/\/(all|about|followers|following|friends|likes|photos|videos|reels|mentions|reviews|events|shop|community|communities|services|offers)$/i.test(href)) continue;
+        // Prefer strong/span inside the author link or h2/h3 wrapping it
+        const strongOrH = a.querySelector('strong, span') || a;
+        const t = cleanBusinessNameCandidate(strongOrH.innerText || a.innerText);
+        if (t && t.length <= 60) return t;
+      }
+    }
+
+    // 4. document.title / og:title — valid when Facebook sets the tab title to the page name
+    const cleanTitle = cleanBusinessNameCandidate(document.title);
+    if (cleanTitle && !/^search/i.test(cleanTitle)) return cleanTitle;
+
+    const ogTitle = document.querySelector('meta[property="og:title"]');
+    if (ogTitle) {
+      const t = cleanBusinessNameCandidate(ogTitle.getAttribute('content'));
+      if (t) return t;
+    }
+
+    // 5. JSON-LD structured data
     try {
       const ldScripts = document.querySelectorAll('script[type="application/ld+json"]');
       for (const script of ldScripts) {
         const data = JSON.parse(script.textContent);
-        if (data.name) {
-          const name = data.name.trim();
-          if (name && name.length > 1 && !skipWords.has(name.toLowerCase())) return name;
-        }
-        // Some pages nest it under @graph
-        if (data['@graph'] && Array.isArray(data['@graph'])) {
+        const cand = cleanBusinessNameCandidate(data && data.name);
+        if (cand) return cand;
+        if (data && data['@graph'] && Array.isArray(data['@graph'])) {
           for (const item of data['@graph']) {
-            if (item.name) {
-              const name = item.name.trim();
-              if (name && name.length > 1 && !skipWords.has(name.toLowerCase())) return name;
-            }
+            const gCand = cleanBusinessNameCandidate(item && item.name);
+            if (gCand) return gCand;
           }
         }
       }
     } catch (_) {}
 
-    // Page header — only look inside the profile/commercial page header area
-    const headerArea = document.querySelector(
-      '[data-pagelet="ProfileHeader"], ' +
-      '[data-pagelet="CommercialProfile"], ' +
-      '[data-pagelet="PageHeader"]'
-    );
-    if (headerArea) {
-      const h1InHeader = headerArea.querySelectorAll('h1, h2, strong');
-      for (const el of h1InHeader) {
-        const t = el.innerText.trim();
-        if (t && t.length > 3 && t.length < 120 && !skipWords.has(t.toLowerCase()) && !/^\d+$/.test(t)) {
-          return t;
-        }
-      }
-      const spansInHeader = headerArea.querySelectorAll('span[dir="auto"]');
-      for (const span of spansInHeader) {
-        const t = span.innerText.trim();
-        if (t && t.length > 3 && t.length < 120 && !skipWords.has(t.toLowerCase()) && !/^\d+$/.test(t)) {
-          return t;
-        }
-      }
-    }
-
-    // og:title — reliable for the actual page name
-    const ogTitle = document.querySelector('meta[property="og:title"]');
-    if (ogTitle) {
-      const t = (ogTitle.getAttribute('content') || '').trim();
-      if (t && !skipWords.has(t.toLowerCase())) return t;
-    }
-
-    // h1 headings — only in main content area
-    const h1s = document.querySelectorAll('h1');
-    for (const h1 of h1s) {
-      if (h1.closest(skipSelector)) continue;
-      const t = h1.innerText.trim();
-      if (t && t.length > 3 && !skipWords.has(t.toLowerCase())) return t;
-    }
-
-    // Profile photo alt text — only outside dialogs/sidebars
-    const profileImgs = document.querySelectorAll(
-      'img[alt]:not([alt=""]):not([alt*="post" i]):not([alt*="Photo from" i])'
-    );
-    const ranked = [];
-    for (const img of profileImgs) {
-      if (img.closest(skipSelector)) continue;
-      const alt = img.alt.trim();
-      if (!alt || alt.length < 3 || alt.length > 60) continue;
-      if (skipWords.has(alt.toLowerCase())) continue;
-      if (skipAltPatterns.some(p => p.test(alt))) continue;
-      if (!/^[A-Za-z0-9&\-'. ]+$/.test(alt)) continue;
-      const w = img.naturalWidth || img.width || 999;
-      ranked.push({ alt, score: w < 200 ? 10 : 1 });
-    }
-    if (ranked.length) {
-      ranked.sort((a, b) => b.score - a.score);
-      return ranked[0].alt;
-    }
-
-    // document title fallback — strip notification count first so skipWords can catch facebook/home/etc
-    let title = document.title
-      .replace(/^\(\d+\)\s*/, '')
-      .replace(/\s*[|—-]\s*Facebook$/, '')
-      .trim();
-    if (title && title.length > 3 && !skipWords.has(title.toLowerCase()) && !/^search/i.test(title)) return title;
-
-    // SPA fallback: find the first [dir="auto"] element that looks like a business name
+    // 6. Embedded Relay/ServerJS JSON ("profile_header_renderer" or Page "name" matching slug)
     try {
-      const allEls = document.querySelectorAll('[dir="auto"]');
-      let best = '';
-      let bestScore = -1;
-      for (const el of allEls) {
-        if (el.closest(skipSelector)) continue;
-        const t = el.innerText.trim();
-        if (!t || t.length < 3 || t.length > 80) continue;
-        if (skipWords.has(t.toLowerCase())) continue;
-        const rect = el.getBoundingClientRect();
-        if (rect.width < 20 || rect.width > 600) continue;
-        if (rect.bottom < 0 || rect.top > window.innerHeight) continue;
-        // Score: business names have multiple capitalized words, no numbers at start
-        let score = 0;
-        const words = t.split(/\s+/).filter(Boolean);
-        if (words.length >= 2) score += 3;
-        if (/^[A-Z]/.test(t)) score += 2;
-        if (/^\d/.test(t)) score -= 5;
-        // Penalize known non-name patterns
-        if (/contact|info|photo|review|recommend|see all|open|closed/i.test(t)) score -= 4;
-        if (/^\d{5,}/.test(t.replace(/[\s\-\(\)]/g, ''))) score -= 3;
-        if (score > bestScore) {
-          best = t;
-          bestScore = score;
+      const scripts = document.querySelectorAll('script[type="application/json"]');
+      for (const s of scripts) {
+        const raw = s.textContent || '';
+        if (raw.indexOf('"Profile"') === -1 && raw.indexOf('"Page"') === -1 && raw.indexOf('profile_header') === -1) continue;
+        const m = raw.match(/"__typename"\s*:\s*"(?:Page|User)"[^}]{0,300}?"name"\s*:\s*"([^"]{2,80})"/);
+        if (m && m[1]) {
+          const decoded = JSON.parse('"' + m[1] + '"');
+          const t = cleanBusinessNameCandidate(decoded);
+          if (t) return t;
         }
       }
-      if (best) return best;
     } catch (_) {}
 
-    // URL path fallback: /BusinessName → "BusinessName"
+    // 7. URL path fallback: /BusinessName → "BusinessName"
     try {
       const pathParts = window.location.pathname.replace(/\/$/, '').split('/').filter(Boolean);
       if (pathParts.length && pathParts[0] !== 'profile.php' && pathParts[0] !== 'pages') {
@@ -904,6 +923,35 @@
 
     return Math.max(1, Math.min(10, score));
   }
+
+  // Respond to live extraction requests from popup.js so the popup always gets fresh data
+  chrome.runtime.onMessage.addListener((req, sender, sendResponse) => {
+    if (req && req.action === 'extract_now') {
+      try {
+        extractPageData();
+        const fresh = {
+          url: normalizeUrl(window.location.href).replace(/\/about\/?$/i, ''),
+          business_name: extractBusinessName(),
+          category: extractCategory(),
+          followers: extractFollowers(),
+          email: extractEmail(),
+          phone: extractPhone(),
+          website: extractWebsite(),
+          address: extractAddress(),
+          last_post_date: extractLastPostDate(),
+        };
+        fresh.has_website = !!fresh.website;
+        fresh.qualification_score = calculateScore(fresh);
+        if (fresh.business_name) {
+          chrome.storage.local.set({ currentLead: fresh });
+        }
+        sendResponse({ ok: true, data: fresh });
+      } catch (e) {
+        sendResponse({ ok: false, error: e.message });
+      }
+      return true;
+    }
+  });
 
   const observer = new MutationObserver(() => {
     clearTimeout(extractTimeout);
